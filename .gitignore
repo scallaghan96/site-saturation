@@ -1,0 +1,15 @@
+# Intermediate structure files (large — hundreds of PDBs per run)
+results/*/structures/
+results/*/wildtype/
+
+# LigandMPNN working directories inside results
+results/**/lmpnn/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Input PDB files (may be large / proprietary)
+pdb/
