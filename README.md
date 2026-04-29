@@ -21,6 +21,10 @@ The wildtype is run through the same repack → H-add → minimise → score pro
 
 **Sign convention:** ΔΔG > 0 = destabilising; ΔΔG < 0 = stabilising.
 
+## GPU parallelisation
+
+GPUs are auto-detected via `nvidia-smi` at startup. When more than one CUDA GPU is found, a `ProcessPoolExecutor` is created with one worker process per GPU. Each worker sets `CUDA_VISIBLE_DEVICES` so both OpenMM and the LigandMPNN subprocess are pinned to the assigned card. The two pipeline phases (WT scoring and mutation scoring) are both distributed across the pool, so with N GPUs the wall-clock time drops roughly N-fold. Falls back to single-process CPU execution when no CUDA devices are present.
+
 ## Dependencies
 
 Two conda environments are required:

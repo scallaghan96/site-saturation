@@ -12,7 +12,7 @@ Protocol per mutation/iteration:
   3. Repack ALL side chains with LigandMPNN (--repack_everything 1, fixed sequence)
   4. Add hydrogens at pH 7 with PDBFixer
   5. Minimize full complex (OpenMM AMBER14 + OBC2, n steps)
-  6. Evaluate E_complex, E_receptor, E_antibody at shared minimized coords
+  6. Evaluate E_complex, E_receptor, E_antibody at the SAME minimised coords
   7. ddG = (E_int)[mutant,seed] - (E_int)[wildtype,same seed]
 
 Wildtype uses the same repack → H-add → minimize → score protocol so
@@ -21,6 +21,12 @@ both legs of every ddG share identical treatment. Seeds are matched
 seed-to-seed packing variation.
 
 Sign convention: ddG > 0 = destabilising; ddG < 0 = stabilising.
+
+GPU parallelisation:
+  GPUs are auto-detected via nvidia-smi. One worker process is spawned per
+  GPU; each worker sets CUDA_VISIBLE_DEVICES so both OpenMM and the
+  LigandMPNN subprocess use the assigned card. Falls back to a single
+  CPU worker when no CUDA GPUs are available.
 
 Usage:
     python run_saturation.py \\
@@ -37,10 +43,13 @@ Usage:
 
 import argparse
 import logging
+import multiprocessing as mp
+import os
 import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -84,7 +93,7 @@ AA_HEATMAP_ORDER = list("GAVLIPFWMSTCYHDENQKR")
 BACKBONE_HEAVY = {"N", "CA", "C", "O", "OXT"}
 
 # ---------------------------------------------------------------------------
-# OpenMM platform — initialise once, reuse
+# OpenMM platform — one instance per worker process
 # ---------------------------------------------------------------------------
 
 _PLATFORM: Platform = None
@@ -103,6 +112,38 @@ def get_platform() -> Platform:
         if _PLATFORM is None:
             raise RuntimeError("No OpenMM platform available")
     return _PLATFORM
+
+
+# ---------------------------------------------------------------------------
+# GPU detection and parallel worker infrastructure
+# ---------------------------------------------------------------------------
+
+# Set by _worker_init in each subprocess; used in log messages.
+_WORKER_GPU: int = 0
+
+
+def detect_gpus() -> int:
+    """Return the number of CUDA GPUs reported by nvidia-smi (0 if unavailable)."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0:
+            return len([l for l in r.stdout.strip().splitlines() if l.strip()])
+    except Exception:
+        pass
+    return 0
+
+
+def _worker_init(gpu_queue) -> None:
+    """Called once per worker process. Pops a GPU index from the queue and
+    sets CUDA_VISIBLE_DEVICES so all CUDA operations in this process (OpenMM
+    and the LigandMPNN subprocess) use only that card."""
+    global _WORKER_GPU, _PLATFORM
+    _WORKER_GPU = gpu_queue.get()
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(_WORKER_GPU)
+    _PLATFORM = None  # ensure fresh initialisation in this process
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +362,9 @@ def pack_with_ligandmpnn(
                               the packer copies input torsions instead of
                               predicting new ones — a silent no-op)
 
+    CUDA_VISIBLE_DEVICES is inherited from the calling process, routing the
+    subprocess to the worker's assigned GPU.
+
     Returns path to packed PDB or None on failure.
     """
     if skip:
@@ -494,6 +538,115 @@ def score_wt_for_seed(
 
 
 # ---------------------------------------------------------------------------
+# Worker functions (top-level so they are picklable across processes)
+# ---------------------------------------------------------------------------
+
+def _wt_worker(args: dict) -> tuple:
+    """Score WT for one seed. Returns (seed, e_interaction)."""
+    seed = args["seed"]
+    stem = args["stem"]
+    out_dir = Path(args["out_dir"])
+    wt_score_file = out_dir / "e_interaction.txt"
+
+    if wt_score_file.exists():
+        e = float(wt_score_file.read_text().strip())
+        log.info(f"[{stem}] WT seed={seed} (cached): {e:.2f} kcal/mol")
+        return (seed, e)
+
+    gpu_tag = f"GPU{_WORKER_GPU}" if "CUDA_VISIBLE_DEVICES" in os.environ else "CPU"
+    log.info(f"[{stem}] Scoring WT (seed={seed}, {gpu_tag}) ...")
+    e = score_wt_for_seed(
+        Path(args["pdb_path"]),
+        seed,
+        args["fixed_residues_str"],
+        args["receptor_chains"],
+        args["antibody_chains"],
+        args["min_steps"],
+        out_dir,
+        args["skip_packing"],
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wt_score_file.write_text(str(e))
+    log.info(f"[{stem}] WT seed={seed}: {e:.2f} kcal/mol")
+    return (seed, e)
+
+
+def _mutation_worker(args: dict) -> dict:
+    """Full pipeline for one (position, mutation, seed). Returns a row dict."""
+    pos_label = args["pos_label"]
+    mut_aa3 = args["mut_aa3"]
+    mut_aa1 = args["mut_aa1"]
+    wt_aa1 = args["wt_aa1"]
+    seed = args["seed"]
+    iteration = args["iteration"]
+    wt_e = args["wt_e"]
+    stem = args["stem"]
+
+    label = f"{pos_label}_{wt_aa1}{mut_aa1}_s{seed}"
+    iter_dir = Path(args["iter_dir"])
+    iter_dir.mkdir(parents=True, exist_ok=True)
+
+    row = dict(
+        pdb=stem,
+        chain=args["chain_id"],
+        resnum=args["res_num"],
+        icode=args["icode"],
+        position=pos_label,
+        wt_aa=wt_aa1,
+        mut_aa=mut_aa1,
+        iteration=iteration,
+        seed=seed,
+        wt_e_interaction=wt_e,
+        mut_e_interaction=np.nan,
+        ddG=np.nan,
+        status="pending",
+    )
+
+    try:
+        pdb_path = Path(args["pdb_path"])
+
+        # 1. Mutation stub (backbone only at target, no H)
+        stub = iter_dir / "01_stub.pdb"
+        create_mutation_stub(pdb_path, args["chain_id"], args["res_num"], args["icode"], mut_aa3, stub)
+
+        # 2. Complete heavy atoms (ideal SC geometry at mutation site)
+        heavy = iter_dir / "02_heavy.pdb"
+        complete_heavy_atoms(stub, heavy)
+
+        # 3. Repack with LigandMPNN (--repack_everything 1 ensures the packer
+        #    actually predicts new SC angles rather than copying input torsions)
+        packed = pack_with_ligandmpnn(
+            heavy, iter_dir / "03_lmpnn", args["fixed_residues_str"],
+            seed=seed, skip=args["skip_packing"],
+        )
+        if packed is None:
+            raise RuntimeError("LigandMPNN returned no output")
+
+        # 4. Add hydrogens
+        h_pdb = iter_dir / "04_packed_h.pdb"
+        add_hydrogens(packed, h_pdb)
+
+        # 5. Score interface energy
+        scores = score_interface(h_pdb, args["receptor_chains"], args["antibody_chains"], args["min_steps"])
+        ddG = scores["e_interaction"] - wt_e
+
+        row.update(
+            mut_e_interaction=scores["e_interaction"],
+            ddG=round(ddG, 4),
+            status="ok",
+        )
+
+        gpu_tag = f"GPU{_WORKER_GPU}" if "CUDA_VISIBLE_DEVICES" in os.environ else "CPU"
+        log.info(f"  [{stem}] {label}: ddG={ddG:+.2f} kcal/mol ({gpu_tag})")
+
+    except Exception as exc:
+        row["status"] = f"error: {exc}"
+        log.warning(f"  [{stem}] {label} FAILED: {exc}")
+
+    return row
+
+
+# ---------------------------------------------------------------------------
 # Heatmap
 # ---------------------------------------------------------------------------
 
@@ -534,13 +687,11 @@ def plot_heatmap(summary_df: pd.DataFrame, out_path: Path, title: str = "") -> N
         ax.set_yticklabels([pos], fontsize=10)
         ax.tick_params(axis="x", which="both", length=0)
 
-        # Annotate ddG values
         for j, val in enumerate(data):
             if np.isfinite(val):
                 ax.text(j, 0, f"{val:+.1f}", ha="center", va="center",
                         fontsize=6, color="black")
 
-        # Mark WT position
         if wt_aa in AA_HEATMAP_ORDER:
             wt_j = AA_HEATMAP_ORDER.index(wt_aa)
             ax.add_patch(plt.Rectangle(
@@ -575,18 +726,17 @@ def run_saturation_for_pdb(
     base_seed: int = 42,
     out_root: Path = None,
     skip_packing: bool = False,
+    executor: ProcessPoolExecutor = None,
 ) -> pd.DataFrame | None:
     pdb_path = Path(pdb_path)
     stem = pdb_path.stem
     out_root = Path(out_root) / stem if out_root else SCRIPT_DIR / "results" / stem
     out_root.mkdir(parents=True, exist_ok=True)
 
-    # Validate chains
     if set(receptor_chains) & set(antibody_chains):
         log.error(f"Receptor and antibody chains overlap: {set(receptor_chains) & set(antibody_chains)}")
         return None
 
-    # Disulfide warnings
     disulfides = find_disulfide_positions(pdb_path)
     if disulfides:
         log.info(f"Disulfide-bonded CYS detected: {disulfides} — mutations at these positions may be unreliable")
@@ -595,7 +745,6 @@ def run_saturation_for_pdb(
     # the mutation site is enforced by renaming the residue in the stub PDB)
     fixed_residues_str = " ".join(get_all_residue_keys(pdb_path))
 
-    # Check resume state
     raw_csv = out_root / "scores_raw.csv"
     completed = load_completed(raw_csv)
     existing_rows = []
@@ -603,44 +752,52 @@ def run_saturation_for_pdb(
         log.info(f"Resuming: {len(completed)} mutation/iterations already done")
         existing_rows = pd.read_csv(raw_csv).to_dict("records")
 
-    # ------------------------------------------------------------------
-    # Wildtype: repack + score for each seed
-    # ------------------------------------------------------------------
     seeds = [base_seed + i for i in range(n_iters)]
+
+    # ------------------------------------------------------------------
+    # Phase 1: WT scoring — one task per seed (parallel when pool available)
+    # ------------------------------------------------------------------
+    wt_base_args = dict(
+        pdb_path=str(pdb_path),
+        stem=stem,
+        fixed_residues_str=fixed_residues_str,
+        receptor_chains=receptor_chains,
+        antibody_chains=antibody_chains,
+        min_steps=min_steps,
+        skip_packing=skip_packing,
+    )
+    wt_args = [
+        {**wt_base_args, "seed": seed, "out_dir": str(out_root / "wildtype" / f"seed_{seed}")}
+        for seed in seeds
+    ]
+
     wt_e_by_seed: dict[int, float] = {}
 
-    for seed in seeds:
-        wt_dir = out_root / "wildtype" / f"seed_{seed}"
-        wt_score_file = wt_dir / "e_interaction.txt"
-        if wt_score_file.exists():
-            wt_e_by_seed[seed] = float(wt_score_file.read_text().strip())
-            log.info(f"[{stem}] WT seed={seed} (cached): {wt_e_by_seed[seed]:.2f} kcal/mol")
-        else:
-            log.info(f"[{stem}] Scoring WT (seed={seed}) ...")
+    if executor is not None:
+        wt_futures = {executor.submit(_wt_worker, a): a["seed"] for a in wt_args}
+        for future in as_completed(wt_futures):
             try:
-                e = score_wt_for_seed(
-                    pdb_path, seed, fixed_residues_str,
-                    receptor_chains, antibody_chains, min_steps, wt_dir, skip_packing,
-                )
+                seed, e = future.result()
                 wt_e_by_seed[seed] = e
-                wt_dir.mkdir(parents=True, exist_ok=True)
-                wt_score_file.write_text(str(e))
-                log.info(f"[{stem}] WT seed={seed}: {e:.2f} kcal/mol")
             except Exception as exc:
-                log.error(f"[{stem}] WT scoring failed (seed={seed}): {exc}")
+                log.error(f"[{stem}] WT scoring failed: {exc}")
+                return None
+    else:
+        for a in wt_args:
+            try:
+                seed, e = _wt_worker(a)
+                wt_e_by_seed[seed] = e
+            except Exception as exc:
+                log.error(f"[{stem}] WT scoring failed: {exc}")
                 return None
 
     wt_e_mean = float(np.mean(list(wt_e_by_seed.values())))
     log.info(f"[{stem}] WT mean interface energy: {wt_e_mean:.2f} kcal/mol  (n={n_iters})")
 
     # ------------------------------------------------------------------
-    # Mutations
+    # Phase 2: Build mutation work list (skipping completed)
     # ------------------------------------------------------------------
-    new_rows = []
-    total = len(residues) * 19 * n_iters
-    done = 0
-    t0 = time.time()
-
+    mut_args = []
     for chain_id, res_num, icode in residues:
         pos_label = f"{chain_id}{res_num}{icode}"
         try:
@@ -653,89 +810,65 @@ def run_saturation_for_pdb(
         if (chain_id, res_num) in disulfides:
             log.warning(f"  {pos_label}: CYS in disulfide bond — results may be unreliable")
 
+        log.info(f"[{stem}] Queuing {pos_label} (WT={wt_aa1})")
         mutations = [aa for aa in ALL_AA_3 if aa != wt_aa3]
-        log.info(f"[{stem}] Saturating {pos_label} (WT={wt_aa1})")
 
         for mut_aa3 in mutations:
             mut_aa1 = AA_3TO1[mut_aa3]
-
             for i in range(n_iters):
                 seed = base_seed + i
-                done += 1
-
-                # Resume check
                 if (pos_label, mut_aa1, i + 1) in completed:
                     log.debug(f"  Skipping {pos_label} {wt_aa1}→{mut_aa1} iter {i+1} (done)")
                     continue
-
                 label = f"{pos_label}_{wt_aa1}{mut_aa1}_s{seed}"
-                iter_dir = out_root / "structures" / label
-                iter_dir.mkdir(parents=True, exist_ok=True)
-
-                wt_e = wt_e_by_seed.get(seed, wt_e_mean)
-
-                row = dict(
-                    pdb=stem,
-                    chain=chain_id,
-                    resnum=res_num,
+                mut_args.append(dict(
+                    pdb_path=str(pdb_path),
+                    stem=stem,
+                    chain_id=chain_id,
+                    res_num=res_num,
                     icode=icode,
-                    position=pos_label,
-                    wt_aa=wt_aa1,
-                    mut_aa=mut_aa1,
-                    iteration=i + 1,
+                    pos_label=pos_label,
+                    mut_aa3=mut_aa3,
+                    mut_aa1=mut_aa1,
+                    wt_aa1=wt_aa1,
                     seed=seed,
-                    wt_e_interaction=wt_e,
-                    mut_e_interaction=np.nan,
-                    ddG=np.nan,
-                    status="pending",
-                )
+                    iteration=i + 1,
+                    wt_e=wt_e_by_seed.get(seed, wt_e_mean),
+                    fixed_residues_str=fixed_residues_str,
+                    receptor_chains=receptor_chains,
+                    antibody_chains=antibody_chains,
+                    min_steps=min_steps,
+                    iter_dir=str(out_root / "structures" / label),
+                    skip_packing=skip_packing,
+                ))
 
-                try:
-                    # 1. Mutation stub (backbone only at target, no H)
-                    stub = iter_dir / "01_stub.pdb"
-                    create_mutation_stub(pdb_path, chain_id, res_num, icode, mut_aa3, stub)
+    # ------------------------------------------------------------------
+    # Phase 3: Run mutations (parallel when pool available)
+    # ------------------------------------------------------------------
+    new_rows = []
+    total = len(mut_args)
+    done = 0
+    t0 = time.time()
 
-                    # 2. Complete heavy atoms (ideal SC geometry at mutation site)
-                    heavy = iter_dir / "02_heavy.pdb"
-                    complete_heavy_atoms(stub, heavy)
-
-                    # 3. Repack with LigandMPNN (--repack_everything 1 ensures the packer
-                    #    actually predicts new SC angles rather than copying input torsions)
-                    packed = pack_with_ligandmpnn(
-                        heavy, iter_dir / "03_lmpnn", fixed_residues_str,
-                        seed=seed, skip=skip_packing,
-                    )
-                    if packed is None:
-                        raise RuntimeError("LigandMPNN returned no output")
-
-                    # 4. Add hydrogens
-                    h_pdb = iter_dir / "04_packed_h.pdb"
-                    add_hydrogens(packed, h_pdb)
-
-                    # 5. Score interface energy
-                    scores = score_interface(h_pdb, receptor_chains, antibody_chains, min_steps)
-                    ddG = scores["e_interaction"] - wt_e
-
-                    row.update(
-                        mut_e_interaction=scores["e_interaction"],
-                        ddG=round(ddG, 4),
-                        status="ok",
-                    )
-
-                    # ETA
-                    elapsed = time.time() - t0
-                    rate = elapsed / done if done else 0
-                    remaining = rate * (total - done)
-                    log.info(
-                        f"  {label}: ddG={ddG:+.2f} kcal/mol  "
-                        f"[{done}/{total}, ETA {remaining/60:.0f} min]"
-                    )
-
-                except Exception as exc:
-                    row["status"] = f"error: {exc}"
-                    log.warning(f"  {label} FAILED: {exc}")
-
-                new_rows.append(row)
+    if executor is not None:
+        futures = {executor.submit(_mutation_worker, a): a for a in mut_args}
+        for future in as_completed(futures):
+            done += 1
+            row = future.result()
+            new_rows.append(row)
+            elapsed = time.time() - t0
+            rate = elapsed / done
+            remaining = rate * (total - done)
+            log.info(f"  [{stem}] Progress: {done}/{total}, ETA {remaining/60:.0f} min")
+    else:
+        for a in mut_args:
+            done += 1
+            row = _mutation_worker(a)
+            new_rows.append(row)
+            elapsed = time.time() - t0
+            rate = elapsed / done if done else 0
+            remaining = rate * (total - done)
+            log.info(f"  [{stem}] Progress: {done}/{total}, ETA {remaining/60:.0f} min")
 
     # ------------------------------------------------------------------
     # Save results
@@ -808,22 +941,58 @@ def main():
         log.error(f"No PDB files in {pdb_dir}")
         sys.exit(1)
 
+    # GPU detection
+    n_gpus = detect_gpus()
+    if n_gpus > 1:
+        log.info(f"Detected {n_gpus} GPUs — spawning {n_gpus} parallel workers")
+    elif n_gpus == 1:
+        log.info("Detected 1 GPU — running sequentially")
+    else:
+        log.info("No CUDA GPUs detected — running on CPU")
+
     all_dfs = []
-    for pdb_path in pdb_files:
-        log.info(f"\n{'='*70}\n  {pdb_path.name}\n{'='*70}")
-        df = run_saturation_for_pdb(
-            pdb_path,
-            residues,
-            receptor_chains=args.receptor_chains,
-            antibody_chains=args.antibody_chains,
-            n_iters=args.n_iters,
-            min_steps=args.min_steps,
-            base_seed=args.base_seed,
-            out_root=out_dir,
-            skip_packing=args.skip_packing,
-        )
-        if df is not None:
-            all_dfs.append(df)
+
+    if n_gpus > 1:
+        with mp.Manager() as manager:
+            gpu_queue = manager.Queue()
+            for i in range(n_gpus):
+                gpu_queue.put(i)
+            with ProcessPoolExecutor(
+                max_workers=n_gpus,
+                initializer=_worker_init,
+                initargs=(gpu_queue,),
+            ) as executor:
+                for pdb_path in pdb_files:
+                    log.info(f"\n{'='*70}\n  {pdb_path.name}\n{'='*70}")
+                    df = run_saturation_for_pdb(
+                        pdb_path, residues,
+                        receptor_chains=args.receptor_chains,
+                        antibody_chains=args.antibody_chains,
+                        n_iters=args.n_iters,
+                        min_steps=args.min_steps,
+                        base_seed=args.base_seed,
+                        out_root=out_dir,
+                        skip_packing=args.skip_packing,
+                        executor=executor,
+                    )
+                    if df is not None:
+                        all_dfs.append(df)
+    else:
+        for pdb_path in pdb_files:
+            log.info(f"\n{'='*70}\n  {pdb_path.name}\n{'='*70}")
+            df = run_saturation_for_pdb(
+                pdb_path, residues,
+                receptor_chains=args.receptor_chains,
+                antibody_chains=args.antibody_chains,
+                n_iters=args.n_iters,
+                min_steps=args.min_steps,
+                base_seed=args.base_seed,
+                out_root=out_dir,
+                skip_packing=args.skip_packing,
+                executor=None,
+            )
+            if df is not None:
+                all_dfs.append(df)
 
     if all_dfs:
         combined = pd.concat(all_dfs, ignore_index=True)
